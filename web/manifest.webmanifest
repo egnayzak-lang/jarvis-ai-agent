@@ -1,0 +1,19 @@
+{
+  "name": "JARVIS AI",
+  "short_name": "JARVIS",
+  "description": "A local AI assistant with a 3D hologram head. Built by Omar Waled.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#05080f",
+  "theme_color": "#05080f",
+  "icons": [
+    {
+      "src": "/assets/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

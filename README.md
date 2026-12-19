@@ -20,7 +20,7 @@ The head is built from primitives and turns red while listening:
 | Chat | Gemini answers in Arabic or English, streamed as it is written, with the last 12 messages of the conversation as context |
 | Conversations | Several saved threads in SQLite: new chat, switch, rename by first message, delete |
 | Voice | Browser Web Speech API for recognition, `speechSynthesis` for replies |
-| Hologram | Procedural 3D head and bust (Three.js) that turns, tilts and breathes, and turns red while listening |
+| Hologram | A rigged 3D robot head (Three.js + glTF) drawn as a blue hologram: wireframe skin, orbiting particles, floor ring and scanlines. It turns, tilts and breathes, and turns red while listening. `?view=body` shows the whole robot |
 | Who built it | Asked who made, built or developed it, JARVIS names **Omar Waled**, with or without a key |
 | Deterministic commands | "افتح يوتيوب", "ابحث عن ...", "open example.com" work **without** an API key |
 | Local tools | Open an allowlisted app, list a folder, read a small text file, save a note |
@@ -89,7 +89,8 @@ agent_tools.py          the constrained tools and every guard they rely on
 desktop.py              optional PySide6 shell (pip install -r requirements-desktop.txt)
 web/index.html          the UI shell
 web/app.js              chat, voice loop, settings, command routing
-web/hologram.js         the Three.js head, bust and particles
+web/hologram.js         the Three.js hologram: model loading, materials, idle rig, particles
+web/models/             RobotExpressive.glb, the rigged robot head (CC0, see attribution)
 identity.py             the deterministic "who made you" answer
 web/style.css           layout and theme
 tests/                  pytest suite for the tools, the HTTP surface and the phases
@@ -156,9 +157,13 @@ Not verified here, and needs the owner's machine:
 
 ## Known limitations
 
-- The hologram is procedural geometry, not a rigged 3D model; it needs internet
-  to load Three.js from a CDN, and falls back to a static glyph without it. The
-  head is built from primitives, so it reads as a stylized hologram, not a sculpt.
+- The hologram loads Three.js from a CDN, so the first paint needs internet; without
+  it the page shows a static glyph instead of the head. The model itself ships with
+  the repo (`web/models/RobotExpressive.glb`), so the head does not depend on a CDN.
+- Only the head is framed by default. `?view=body` shows the full robot, which is a
+  good look on a wide screen and a small one on a phone.
+- The installed-app (PWA) shell is registered and caches the page for offline
+  reloads, but chat and tools still need the local server running.
 - Browser speech recognition works best in Chrome or Edge, may stop on its own,
   and is not reliable inside Qt WebEngine.
 - The top navigation items (Chat, Apps, Analysis, Tools) are decorative labels;
@@ -172,3 +177,14 @@ Not verified here, and needs the owner's machine:
 
 Created & Developed by **Omar Waled**. © 2026 Omar Waled. All rights reserved.
 Third-party services and libraries keep their own licenses.
+
+The 3D model in `web/models/RobotExpressive.glb` is not mine:
+
+- **RobotExpressive** by Tomás Laulhé (Quaternius), released under **CC0 1.0**
+  (public domain). Facial expression morph targets and the glTF conversion are by
+  Don McCurdy, from the three.js examples repository:
+  https://github.com/mrdoob/three.js/tree/dev/examples/models/gltf/RobotExpressive
+- The hologram materials, wireframe overlay, idle rig, particles and framing in
+  `web/hologram.js` are original work for this project.
+
+Three.js is loaded from a CDN under the MIT license.

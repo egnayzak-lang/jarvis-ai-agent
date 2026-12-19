@@ -293,6 +293,16 @@ async def guard_requests(request: Request, call_next):
 app.mount('/assets', StaticFiles(directory=BASE / 'web'), name='assets')
 
 
+@app.get('/manifest.webmanifest')
+def manifest():
+    return FileResponse(BASE / 'web' / 'manifest.webmanifest', media_type='application/manifest+json')
+
+
+@app.get('/sw.js')
+def service_worker():
+    return FileResponse(BASE / 'web' / 'sw.js', media_type='text/javascript')
+
+
 @app.get('/')
 def home():
     return FileResponse(BASE / 'web' / 'index.html')

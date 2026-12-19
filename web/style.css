@@ -24,3 +24,14 @@
   font-family:ui-monospace,Consolas,monospace;direction:ltr;text-align:left;
   overflow-wrap:anywhere}
 .tool-line::before{content:""}
+
+/* hologram treatment: scanlines and a slow sweep over the canvas */
+.scanlines{position:absolute;inset:0;z-index:2;pointer-events:none;
+  background:repeating-linear-gradient(to bottom,rgba(90,220,255,.055) 0 1px,transparent 1px 3px);
+  mix-blend-mode:screen;animation:scan 7s linear infinite}
+.scanlines::after{content:"";position:absolute;left:0;right:0;height:22%;
+  background:linear-gradient(to bottom,transparent,rgba(80,200,255,.10),transparent);
+  animation:sweep 6s ease-in-out infinite}
+.robot-stage.listening .scanlines{background:repeating-linear-gradient(to bottom,rgba(255,120,120,.07) 0 1px,transparent 1px 3px)}
+@keyframes scan{from{background-position-y:0}to{background-position-y:60px}}
+@keyframes sweep{0%{top:-25%}100%{top:105%}}

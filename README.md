@@ -1,0 +1,133 @@
+# JARVIS AI
+
+A local desktop assistant: a FastAPI server, a browser UI with a 3D hologram
+character and speech, an optional native Windows shell, local chat history in
+SQLite, and a small set of constrained computer actions that ask for
+confirmation before they run.
+
+Built and designed by **Omar Waled**.
+
+![The JARVIS AI web interface](docs/screenshots/ui-idle.jpg)
+
+## What it does
+
+| Area | Behaviour |
+| --- | --- |
+| Chat | Gemini answers in Arabic or English, with the last 12 messages as context |
+| Voice | Browser Web Speech API for recognition, `speechSynthesis` for replies |
+| Hologram | Procedural 3D character (Three.js) that idles, leans, and turns red while listening |
+| Deterministic commands | "افتح يوتيوب", "ابحث عن ...", "open example.com" work **without** an API key |
+| Local tools | Open an allowlisted app, list a folder, read a small text file, save a note |
+| History | Every message is stored locally in `jarvis_history.db`; one click clears it |
+| Desktop shell | Optional PySide6 window that serves the same app on a random loopback port |
+
+## Requirements
+
+- Windows 10/11 for the local computer actions (`open_app`, folder listing, notes).
+  Chat, the UI, and the web commands also run on macOS and Linux.
+- Python 3.11 – 3.13.
+- A Gemini API key and an internet connection for AI chat and free-form tool
+  routing. The deterministic commands, the UI and the local tools work without one.
+
+## Quick start (Windows)
+
+```
+setup_windows.bat        :: creates .venv and installs requirements.txt
+```
+
+Then either put your key in `.env` (`GEMINI_API_KEY=...`, see `.env.example`) or
+paste it in the app's **Settings** page, which stores it in the OS credential
+store instead of a file.
+
+```
+run_web.bat              :: browser version on http://127.0.0.1:8000
+run_windows.bat          :: native window (needs requirements-desktop.txt)
+```
+
+## Quick start (macOS / Linux)
+
+```
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+echo "GEMINI_API_KEY=your-key" > .env
+.venv/bin/python -m uvicorn server:app --host 127.0.0.1 --port 8000
+```
+
+On a Linux box without a Secret Service backend, `keyring` is unavailable, so the
+Settings page refuses to store a key and tells you to use `.env` instead. That is
+deliberate: the app never writes a secret into a plain file it manages itself.
+
+## How it is put together
+
+```
+server.py               FastAPI app: pages, chat, history, actions, key storage
+agent_tools.py          the constrained tools and every guard they rely on
+desktop.py              optional PySide6 shell (pip install -r requirements-desktop.txt)
+web/index.html          the UI shell
+web/app.js              chat, voice loop, settings, command routing
+web/hologram.js         the Three.js character and particles
+web/style.css           layout and theme
+tests/                  pytest suite for the tools and the HTTP surface
+```
+
+Request flow for a typed or spoken message:
+
+1. `/api/action` — deterministic patterns. Known sites, allowlisted apps (with a
+   confirmation), `ابحث عن ...`, or a typed public domain. No model involved.
+2. `/api/agent` — Gemini picks one tool from a fixed list and fills one argument;
+   the server validates the choice and the argument before running anything.
+3. `/api/chat` — plain conversation.
+
+## The tools and their limits
+
+| Tool | What it can do | Guard |
+| --- | --- | --- |
+| `search_web` | Build a Google search URL | Opens in a new tab; the server does not fetch it |
+| `open_website` | Open a public HTTPS URL | https only; no credentials, no ports, no loopback, private, link-local or reserved addresses, no single-label hosts |
+| `open_app` | Launch one of 8 allowlisted programs | Name must be in `APPS`; argv is a fixed list; `shell=False`; confirmation first; Windows only |
+| `list_folder` | List up to 40 entries | Path resolved against `$HOME`; anything outside it is refused |
+| `read_text` | Read up to 100 KB | Same path rule, plus an extension allowlist; `.env` and key files are not readable |
+| `save_note` | Write a `.txt` note | Confirmation first; fixed folder (`Documents/JARVIS_Notes`), generated filename |
+
+There is no shell, no arbitrary code execution, no delete, and no upload. Every
+endpoint that acts is reachable only on loopback, and the server rejects requests
+whose `Host` header is not a loopback name, which blocks DNS-rebinding tricks.
+
+## What was verified, and what was not
+
+Verified on a Linux machine:
+
+- `pytest`: 67 tests covering every tool, the allowlist, path traversal (including
+  a symlink escape), the private-address blocklist, the confirmation flow, the
+  no-key failure paths, and the Host-header guard.
+- The web UI in headless Chrome: page load, layout at 1440×900 and 390×844, the
+  Three.js hologram rendering, chat with no key (a clean Arabic message, not a
+  stack trace), a quick command opening a site, an app command asking for
+  confirmation, and the settings dialog saving and testing a key.
+
+Not verified here, and needs the owner's machine:
+
+- A real Gemini key and therefore a real answer, real tool routing, and a real
+  speech reply.
+- Launching Windows programs: the launch path is unit-tested with a stubbed
+  `subprocess.Popen`, never on real Windows.
+- The PySide6 desktop shell (not installed in this environment).
+- Microphone speech recognition: headless Chrome has no microphone, so the
+  recognition and text-to-speech paths are untested end to end.
+
+## Known limitations
+
+- The hologram is procedural geometry, not a rigged 3D model; it needs internet
+  to load Three.js from a CDN, and falls back to a static glyph without it.
+- Browser speech recognition works best in Chrome or Edge, may stop on its own,
+  and is not reliable inside Qt WebEngine.
+- The top navigation items (Chat, Apps, Analysis, Tools) are decorative labels;
+  the left sidebar and the right panel are the working controls.
+- `open_app` depends on the program being on `PATH`; VS Code in particular needs
+  the `code` command installed.
+- Chat history is one local SQLite file with no encryption.
+
+## License and attribution
+
+Created & Developed by **Omar Waled**. © 2026 Omar Waled. All rights reserved.
+Third-party services and libraries keep their own licenses.

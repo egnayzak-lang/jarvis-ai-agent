@@ -1,0 +1,20 @@
+# Secrets and local state - never commit these
+.env
+.env.local
+jarvis_history.db
+jarvis_history.db-journal
+jarvis_notes/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

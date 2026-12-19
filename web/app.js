@@ -476,3 +476,132 @@ $('deleteKey').onclick = async () => {
     $('keyState').textContent = e.message;
   }
 };
+
+// ------------------------------------------------------- server voice loop
+// The browser's own SpeechRecognition stays the default. When the server reports
+// configured speech engines (/api/voice/status), a mic button appears and records
+// through /ws/voice instead: audio in, transcript, reply and audio out, all from
+// the server, so the loop works in any browser and on the phone.
+let voiceReady = false;
+let voiceSocket = null;
+let recorder = null;
+let recordedChunks = [];
+let voiceBubble = null;
+let pendingAudioMime = 'audio/wav';
+let voicePlayer = null;
+
+async function checkServerVoice() {
+  const btn = $('talk');
+  if (!btn) return;
+  try {
+    const status = await (await fetch('/api/voice/status')).json();
+    voiceReady = !!status.available;
+    btn.title = voiceReady
+      ? 'صوت السيرفر: ' + status.stt + ' → ' + status.tts
+      : (status.message || 'صوت السيرفر مش متاح');
+  } catch {
+    voiceReady = false;
+  }
+  btn.hidden = !voiceReady;
+}
+
+function ensureVoiceSocket() {
+  if (voiceSocket && voiceSocket.readyState === WebSocket.OPEN) {
+    return Promise.resolve(voiceSocket);
+  }
+  return new Promise((resolve, reject) => {
+    const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
+    const ws = new WebSocket(scheme + '://' + location.host + '/ws/voice');
+    ws.binaryType = 'arraybuffer';
+    ws.onmessage = (event) => {
+      if (typeof event.data !== 'string') {
+        playVoiceAudio(event.data);
+        return;
+      }
+      let evt;
+      try { evt = JSON.parse(event.data); } catch { return; }
+      if (evt.type === 'ready') { voiceSocket = ws; resolve(ws); return; }
+      handleVoiceEvent(evt);
+    };
+    ws.onerror = () => reject(new Error('voice socket'));
+  });
+}
+
+function handleVoiceEvent(evt) {
+  if (evt.type === 'transcript') {
+    bubble('user', evt.text);
+    voiceBubble = null;
+  } else if (evt.type === 'delta') {
+    if (!voiceBubble) voiceBubble = bubble('assistant', '');
+    voiceBubble.textContent += evt.text;
+    messages.scrollTop = messages.scrollHeight;
+  } else if (evt.type === 'tool') {
+    toolLine(evt);
+  } else if (evt.type === 'confirm') {
+    bubble('assistant', evt.reply || 'الأداة دي محتاجة تأكيد منك.');
+  } else if (evt.type === 'audio') {
+    pendingAudioMime = evt.mime || 'audio/wav';
+  } else if (evt.type === 'empty') {
+    bubble('assistant', evt.message || 'مسعتش كلام واضح.');
+    mode('idle');
+  } else if (evt.type === 'tts_error' || evt.type === 'error') {
+    bubble('assistant', evt.message || 'حصل خطأ في الصوت.');
+    mode('idle');
+  } else if (evt.type === 'done') {
+    if (evt.conversation_id) conversationId = evt.conversation_id;
+    loadConversations();
+  }
+}
+
+function playVoiceAudio(buffer) {
+  try {
+    if (voicePlayer) voicePlayer.pause();
+    voicePlayer = new Audio(URL.createObjectURL(new Blob([buffer], { type: pendingAudioMime })));
+    mode('speaking');
+    voicePlayer.onended = () => mode('idle');
+    voicePlayer.play().catch(() => mode('idle'));
+  } catch {
+    mode('idle');
+  }
+}
+
+async function startRecording() {
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  const type = window.MediaRecorder && MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : '';
+  recorder = new MediaRecorder(stream, type ? { mimeType: type } : undefined);
+  recordedChunks = [];
+  recorder.ondataavailable = (e) => { if (e.data.size) recordedChunks.push(e.data); };
+  recorder.onstop = async () => {
+    stream.getTracks().forEach((t) => t.stop());
+    $('talk').classList.remove('recording');
+    const ws = await ensureVoiceSocket();
+    ws.send(JSON.stringify({
+      type: 'start',
+      mime: recorder.mimeType || 'audio/webm',
+      conversation_id: conversationId,
+    }));
+    for (const chunk of recordedChunks) {
+      ws.send(await chunk.arrayBuffer());
+    }
+    ws.send(JSON.stringify({ type: 'stop' }));
+    mode('idle');
+  };
+  recorder.start();
+  $('talk').classList.add('recording');
+  mode('listening');
+}
+
+$('talk').onclick = async () => {
+  if (recorder && recorder.state === 'recording') {
+    recorder.stop();
+    return;
+  }
+  try {
+    await startRecording();
+  } catch (err) {
+    bubble('assistant', 'تعذر الوصول للميكروفون: ' + err.message);
+    mode('idle');
+  }
+};
+
+checkServerVoice();

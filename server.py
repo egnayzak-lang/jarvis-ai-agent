@@ -16,23 +16,26 @@ Security posture:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import pathlib
 import re
 import sqlite3
+import threading
 import time
 from contextlib import closing
 from datetime import datetime, timezone
 from urllib.parse import quote_plus
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 import identity
+import voice
 from agent_tools import APPS, CONFIRMABLE_TOOLS, TOOL_NAMES, execute as execute_agent_tool
 
 BASE = pathlib.Path(__file__).resolve().parent
@@ -41,7 +44,12 @@ DB = BASE / 'jarvis_history.db'
 app = FastAPI(title='JARVIS AI', docs_url=None, redoc_url=None)
 KEY_SERVICE = 'JARVIS_AI_Omar_Waled'
 KEY_ACCOUNT = 'Gemini_API_Key'
-DEFAULT_MODEL = os.getenv('GEMINI_MODEL', 'gemini-2.5-flash')
+DEFAULT_MODEL = os.getenv('GEMINI_MODEL', 'gemini-flash-lite-latest')
+# Google retires model names: gemini-2.5-flash answered 404 for a fresh key in
+# December 2026, and a busy model answers 503/504. So a failed call falls through
+# this list instead of dead-ending on one hard-coded name.
+FALLBACK_MODELS = [m.strip() for m in os.getenv(
+    'GEMINI_FALLBACK_MODELS', 'gemini-3.1-flash-lite,gemini-flash-latest').split(',') if m.strip()]
 VERSION = '1.1.0'
 
 
@@ -159,12 +167,82 @@ def test_gemini_key():
         raise HTTPException(400, 'احفظ مفتاح Gemini أولًا.')
     try:
         from google import genai
-        result = genai.Client(api_key=key).models.generate_content(
-            model=DEFAULT_MODEL, contents='Reply with OK only.'
-        )
+        result = generate_model(genai.Client(api_key=key), 'Reply with OK only.')
         return {'ok': bool(getattr(result, 'text', ''))}
-    except Exception:
-        raise HTTPException(502, 'فشل الاتصال. راجع المفتاح واسم الموديل والإنترنت.')
+    except Exception as exc:
+        raise HTTPException(502, 'فشل الاتصال. راجع المفتاح واسم الموديل والإنترنت. ' + error_text(exc))
+
+
+def model_chain() -> list[str]:
+    """The models to try, in order: the configured one first, then fallbacks."""
+    chain = [DEFAULT_MODEL]
+    for name in FALLBACK_MODELS:
+        if name and name not in chain:
+            chain.append(name)
+    return chain
+
+
+def error_text(exc: Exception) -> str:
+    """What Gemini actually said, short enough for a chat bubble."""
+    raw = str(exc).replace('\n', ' ').strip()
+    code = ''
+    match = re.search(r'\b(4\d\d|5\d\d)\s+([A-Z_]+)', raw)
+    if match:
+        code = match.group(1) + ' ' + match.group(2)
+    detail = ''
+    quoted = re.search(r"'message':\s*'([^']{0,160})", raw)
+    if quoted:
+        detail = quoted.group(1)
+    parts = [part for part in (code, detail) if part]
+    if not parts:
+        parts = [type(exc).__name__ + ': ' + raw[:160]]
+    return ' · '.join(parts)
+
+
+def retryable(exc: Exception) -> bool:
+    """Transient (or a retired model name), so another model may still answer."""
+    raw = str(exc)
+    return bool(re.search(r'\b(404|429|500|502|503|504)\b', raw)) or 'UNAVAILABLE' in raw
+
+
+def stream_model(client, contents, config=None):
+    """Stream a reply, moving to the next model when one is busy or retired."""
+    last: Exception | None = None
+    for model in model_chain():
+        started = False
+        kwargs = {'model': model, 'contents': contents}
+        if config is not None:
+            kwargs['config'] = config
+        try:
+            for chunk in client.models.generate_content_stream(**kwargs):
+                started = True
+                yield chunk
+            return
+        except Exception as exc:
+            last = exc
+            if started or not retryable(exc):
+                raise
+    if last is not None:
+        raise last
+    raise RuntimeError('no model configured')
+
+
+def generate_model(client, contents, config=None):
+    """One non-streamed reply, with the same fallback chain."""
+    last: Exception | None = None
+    for model in model_chain():
+        kwargs = {'model': model, 'contents': contents}
+        if config is not None:
+            kwargs['config'] = config
+        try:
+            return client.models.generate_content(**kwargs)
+        except Exception as exc:
+            last = exc
+            if not retryable(exc):
+                raise
+    if last is not None:
+        raise last
+    raise RuntimeError('no model configured')
 
 
 # ------------------------------------------------------------ storage helpers
@@ -433,8 +511,21 @@ SYSTEM_PROMPT = (
     + identity.DEVELOPER + ' did.'
 )
 
+# Added only when the model is given tools. Without it the line above ("never claim
+# you acted") reads as "you cannot act", and the model politely refuses a request it
+# could have done: seen with the real API on 19 Dec 2026.
+TOOLS_PROMPT = (
+    '\nعندك أدوات حقيقية تقدر تنفذ بيها على جهاز المستخدم: فتح برنامج من قائمة محددة، '
+    'عرض محتويات مجلد، قراءة ملف صغير، حفظ ملاحظة، فتح موقع، البحث في الويب، '
+    'وتخزين حاجة عشان تفتكرها بعدين. '
+    'لو الطلب ينفعه أداة منهم، نادي الأداة على طول بدل ما ترفض أو تقول للمستخدم يعملها بنفسه. '
+    'الممنوع إنك تدّعي إنك نفذت حاجة من غير ما تنادي الأداة؛ وبعد ما ترجع نتيجة الأداة، '
+    'اشرح للمستخدم اللي حصل في سطر أو اتنين.'
+)
 
-def build_prompt(message: str, conversation_id: int | None) -> str:
+
+def build_prompt(message: str, conversation_id: int | None,
+                 tools_enabled: bool = False) -> str:
     with closing(conn()) as c:
         cid = conversation_id if conversation_id is not None else latest_conversation(c)
     previous = conversation_messages(cid, limit=12) if cid is not None else []
@@ -447,7 +538,8 @@ def build_prompt(message: str, conversation_id: int | None) -> str:
     if notes:
         memory_block = ('\nحاجات المستخدم طلب منك تفتكرها: '
                         + ' | '.join(row['text'] for row in notes))
-    return SYSTEM_PROMPT + memory_block + '\n' + context + '\nالمستخدم: ' + message
+    head = SYSTEM_PROMPT + (TOOLS_PROMPT if tools_enabled else '')
+    return head + memory_block + '\n' + context + '\nالمستخدم: ' + message
 
 
 @app.post('/api/chat')
@@ -467,10 +559,10 @@ def chat(payload: ChatIn):
     try:
         from google import genai
         client = genai.Client(api_key=key)
-        response = client.models.generate_content(model=DEFAULT_MODEL, contents=prompt)
+        response = generate_model(client, prompt)
         answer = (response.text or '').strip() or 'لم أتمكن من إنشاء رد. حاول مرة أخرى.'
-    except Exception:
-        raise HTTPException(502, 'تعذر الاتصال بـGemini. تأكد من المفتاح والإنترنت واسم الموديل.')
+    except Exception as exc:
+        raise HTTPException(502, 'تعذر الاتصال بـGemini: ' + error_text(exc))
     cid = save('user', message, payload.conversation_id)
     save('assistant', answer, cid)
     return {'reply': answer, 'conversation_id': cid}
@@ -506,7 +598,7 @@ def chat_stream(payload: ChatIn):
         try:
             from google import genai
             client = genai.Client(api_key=key)
-            for chunk in client.models.generate_content_stream(model=DEFAULT_MODEL, contents=prompt):
+            for chunk in stream_model(client, prompt):
                 text = getattr(chunk, 'text', '') or ''
                 if text:
                     collected.append(text)
@@ -517,8 +609,8 @@ def chat_stream(payload: ChatIn):
                 yield _event({'delta': answer})
             save('assistant', answer, cid)
             yield _event({'done': True, 'conversation_id': cid})
-        except Exception:
-            yield _event({'error': 'تعذر الاتصال بـGemini. تأكد من المفتاح والإنترنت واسم الموديل.'})
+        except Exception as exc:
+            yield _event({'error': 'تعذر الاتصال بـGemini: ' + error_text(exc)})
 
     return StreamingResponse(stream(), media_type='text/event-stream', headers=_sse_headers())
 
@@ -687,8 +779,11 @@ def list_tools():
 TOOL_DESCRIPTIONS = {
     'search_web': 'Search the web for a topic and open the results in a browser tab.',
     'open_website': 'Open a public https website in a browser tab.',
-    'open_app': "Launch one allowlisted program on the user's Windows machine.",
-    'list_folder': 'List the contents of a folder inside the user home directory.',
+    'open_app': ("Launch one allowlisted program on the user's Windows machine. "
+                 "The argument must be one of: vscode, notepad, calculator, explorer, "
+                 "paint, terminal, taskmanager, settings."),
+    'list_folder': ('List the contents of a folder inside the user home directory, '
+                    'for example Documents or Desktop.'),
     'read_text': 'Read a small text file inside the user home directory.',
     'save_note': 'Save a note to a file on the computer.',
     'remember': 'Store a fact the user wants JARVIS to keep for later conversations.',
@@ -769,15 +864,13 @@ def agent_events(message: str, conversation_id: int | None):
         yield {'error': 'مكتبة Gemini مش متاحة على السيرفر.'}
         return
 
-    prompt = build_prompt(message, conversation_id)
+    prompt = build_prompt(message, conversation_id, tools_enabled=True)
     client = genai.Client(api_key=key)
     text_parts: list[str] = []
     traces: list[dict] = []
     try:
         config = types.GenerateContentConfig(tools=gemini_tools(), temperature=0.3)
-        for chunk in client.models.generate_content_stream(
-            model=DEFAULT_MODEL, contents=prompt, config=config
-        ):
+        for chunk in stream_model(client, prompt, config):
             text = getattr(chunk, 'text', '') or ''
             if text:
                 text_parts.append(text)
@@ -807,16 +900,15 @@ def agent_events(message: str, conversation_id: int | None):
                 )
                 + '\nاكتب للمستخدم رد قصير يوضح النتيجة دي.'
             )
-            for chunk in client.models.generate_content_stream(
-                model=DEFAULT_MODEL, contents=follow_up,
-                config=types.GenerateContentConfig(temperature=0.3),
+            for chunk in stream_model(
+                client, follow_up, types.GenerateContentConfig(temperature=0.3)
             ):
                 text = getattr(chunk, 'text', '') or ''
                 if text:
                     text_parts.append(text)
                     yield {'delta': text}
-    except Exception:
-        yield {'error': 'تعذر الاتصال بـGemini. تأكد من المفتاح والإنترنت واسم الموديل.'}
+    except Exception as exc:
+        yield {'error': 'تعذر الاتصال بـGemini: ' + error_text(exc)}
         return
 
     answer = ''.join(text_parts).strip()
@@ -886,6 +978,188 @@ def agent(payload: AgentIn):
         return {'matched': True, 'needs_confirmation': True, **confirm}
     return {'matched': True, 'kind': 'tool' if tools else 'chat',
             'reply': reply, 'tools': tools}
+
+
+# ---------------------------------------------------------------- voice loop
+
+# Tests swap this with (fake_stt, fake_tts); production builds it from the key.
+# JARVIS_FAKE_VOICE=1 installs the offline demo pair instead, so the loop can be
+# exercised end to end (and in CI) without a key, a microphone or a vendor call.
+VOICE_ENGINES = voice.demo_engines() if os.getenv('JARVIS_FAKE_VOICE', '').strip() in {'1', 'true', 'yes'} else None
+VOICE_MAX_AUDIO = 8 * 1024 * 1024      # ~8 MB per utterance
+VOICE_MAX_TEXT = 2000
+
+
+def voice_engines():
+    """The speech engines for this run: injected in tests, Gemini otherwise."""
+    if VOICE_ENGINES is not None:
+        return VOICE_ENGINES
+    return voice.build_engines(get_api_key())
+
+
+@app.get('/api/voice/status')
+def voice_status():
+    """Whether the browser should offer the server voice loop."""
+    try:
+        stt, tts = voice_engines()
+    except voice.VoiceUnavailable as exc:
+        return {'available': False, 'reason': exc.reason,
+                'message': exc.detail, 'has_key': bool(get_api_key())}
+    return {'available': True, 'stt': stt.name, 'tts': tts.name,
+            'has_key': bool(get_api_key())}
+
+
+def _host_allowed(websocket: WebSocket) -> bool:
+    """The HTTP middleware does not cover websockets, so check the Host here."""
+    raw = (websocket.headers.get('host') or '').strip().lower()
+    if not raw:
+        return False
+    if raw.startswith('['):
+        host = raw.split(']')[0] + ']'
+    else:
+        host = raw.split(':')[0]
+    return host in allowed_hosts()
+
+
+async def _stream_turn(message: str, conversation_id: int | None):
+    """Run one agent turn in a worker thread, yielding its events here."""
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue = asyncio.Queue()
+    done = object()
+
+    def worker():
+        try:
+            for event in agent_events(message, conversation_id):
+                loop.call_soon_threadsafe(queue.put_nowait, event)
+        except Exception as exc:  # pragma: no cover - defensive
+            loop.call_soon_threadsafe(queue.put_nowait, {'error': str(exc)})
+        finally:
+            loop.call_soon_threadsafe(queue.put_nowait, done)
+
+    threading.Thread(target=worker, daemon=True).start()
+    while True:
+        item = await queue.get()
+        if item is done:
+            return
+        yield item
+
+
+@app.websocket('/ws/voice')
+async def voice_socket(websocket: WebSocket):
+    """Voice in, voice out: audio frames in, transcript, reply and audio back.
+
+    The browser sends ``{"type": "start"}``, then binary audio frames, then
+    ``{"type": "stop"}``. It can also send ``{"type": "text", "message": ...}``
+    to speak a typed message, which is how the loop is exercised without a mic.
+    """
+    if not _host_allowed(websocket):
+        await websocket.close(code=1008)
+        return
+    await websocket.accept()
+
+    try:
+        stt, tts = voice_engines()
+    except voice.VoiceUnavailable as exc:
+        await websocket.send_json({'type': 'error', 'reason': exc.reason,
+                                   'message': exc.detail})
+        await websocket.close(code=1011)
+        return
+
+    await websocket.send_json({'type': 'ready', 'stt': stt.name, 'tts': tts.name})
+    audio = bytearray()
+    mime = 'audio/webm'
+    conversation_id: int | None = None
+
+    async def speak(text: str):
+        """Send the reply text, then its audio, then done."""
+        try:
+            data, audio_mime = await asyncio.to_thread(tts.synthesize, text)
+        except voice.VoiceUnavailable as exc:
+            await websocket.send_json({'type': 'tts_error', 'message': exc.detail})
+            return
+        await websocket.send_json({'type': 'audio', 'mime': audio_mime,
+                                   'bytes': len(data)})
+        await websocket.send_bytes(data)
+
+    async def turn(text: str, nonlocal_conversation):
+        text = text.strip()[:VOICE_MAX_TEXT]
+        if not text:
+            await websocket.send_json({'type': 'error', 'message': 'مفيش كلام.'})
+            return nonlocal_conversation
+        await websocket.send_json({'type': 'transcript', 'text': text})
+        reply, cid, failed = '', nonlocal_conversation, None
+        async for event in _stream_turn(text, nonlocal_conversation):
+            if 'delta' in event:
+                reply += event['delta']
+                await websocket.send_json({'type': 'delta', 'text': event['delta']})
+            elif 'tool' in event:
+                await websocket.send_json({'type': 'tool', **event['tool']})
+            elif 'confirm' in event:
+                await websocket.send_json({'type': 'confirm', **event['confirm']})
+            elif 'no_key' in event:
+                failed = event['reply']
+            elif 'error' in event:
+                failed = event['error']
+            elif 'done' in event:
+                cid = event.get('conversation_id')
+        if failed:
+            await websocket.send_json({'type': 'error', 'message': failed})
+            return nonlocal_conversation
+        if reply.strip():
+            await websocket.send_json({'type': 'reply', 'text': reply})
+            await speak(reply)
+        await websocket.send_json({'type': 'done', 'conversation_id': cid})
+        return cid
+
+    try:
+        while True:
+            message = await websocket.receive()
+            if message.get('type') == 'websocket.disconnect':
+                return
+            if message.get('bytes') is not None:
+                if len(audio) + len(message['bytes']) > VOICE_MAX_AUDIO:
+                    await websocket.send_json({'type': 'error',
+                                               'message': 'التسجيل أطول من المسموح.'})
+                    audio.clear()
+                    continue
+                audio.extend(message['bytes'])
+                continue
+
+            try:
+                payload = json.loads(message.get('text') or '{}')
+            except json.JSONDecodeError:
+                await websocket.send_json({'type': 'error', 'message': 'طلب غير مفهوم.'})
+                continue
+
+            kind = payload.get('type')
+            if kind == 'start':
+                audio.clear()
+                mime = str(payload.get('mime') or 'audio/webm')
+                conversation_id = payload.get('conversation_id', conversation_id)
+            elif kind == 'ping':
+                await websocket.send_json({'type': 'pong'})
+            elif kind == 'text':
+                conversation_id = await turn(str(payload.get('message') or ''),
+                                             conversation_id)
+            elif kind == 'stop':
+                if not audio:
+                    await websocket.send_json({'type': 'error',
+                                               'message': 'مفيش تسجيل.'})
+                    continue
+                try:
+                    text = await asyncio.to_thread(stt.transcribe, bytes(audio), mime)
+                except voice.VoiceUnavailable as exc:
+                    await websocket.send_json({'type': 'error', 'message': exc.detail})
+                    audio.clear()
+                    continue
+                audio.clear()
+                if not text:
+                    await websocket.send_json({'type': 'empty',
+                                               'message': 'مسعتش كلام واضح.'})
+                    continue
+                conversation_id = await turn(text, conversation_id)
+    except WebSocketDisconnect:
+        return
 
 
 if __name__ == '__main__':  # pragma: no cover - convenience entry point

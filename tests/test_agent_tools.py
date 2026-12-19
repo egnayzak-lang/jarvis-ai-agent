@@ -105,11 +105,11 @@ def test_list_folder_subdirectory(isolated_home):
 @pytest.mark.parametrize('path', ['..', '../..', '/etc', '/etc/passwd', '../../../../etc'])
 def test_list_folder_blocks_escapes(path):
     out = execute('list_folder', path)
-    assert 'غير متاح' in out['reply'] or 'مش موجود' in out['reply']
+    assert 'داخل مجلد المستخدم' in out['reply'] or 'مش موجود' in out['reply']
 
 
 def test_list_folder_missing_directory():
-    assert 'غير متاح' in execute('list_folder', 'nope')['reply']
+    assert 'مش موجود' in execute('list_folder', 'nope')['reply']
 
 
 def test_read_text_inside_home(isolated_home):
@@ -170,3 +170,29 @@ def test_save_note_rejects_empty_text():
 def test_unknown_tool_is_refused():
     assert 'أداة غير متاحة' in execute('run_shell', 'rm -rf /')['reply']
     assert 'أداة غير متاحة' in execute('delete_file', 'notes.txt')['reply']
+
+
+@pytest.mark.parametrize('spoken,expected', [
+    ('code', 'vscode'),
+    ('Code.exe', 'vscode'),
+    ('VS Code', 'vscode'),
+    ('الحاسبة', 'calculator'),
+    ('مدير المهام', 'taskmanager'),
+    ('الطرفية', 'terminal'),
+    ('photoshop', ''),
+    ('', ''),
+])
+def test_app_aliases_resolve_to_allowlisted_keys(spoken, expected):
+    assert agent_tools.app_key(spoken) == expected
+
+
+def test_open_app_accepts_the_executable_name_the_model_says():
+    out = execute('open_app', 'code')
+    assert out.get('needs_confirmation') is True
+    assert 'vscode' in out['reply']
+
+
+def test_open_app_names_the_allowed_programs_when_it_refuses():
+    out = execute('open_app', 'photoshop')
+    assert 'غير مدعوم' in out['reply']
+    assert 'vscode' in out['reply']

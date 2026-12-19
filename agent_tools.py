@@ -36,6 +36,39 @@ APPS = {
     'settings': ['control.exe'],
 }
 
+# What people and models actually say, mapped onto the keys above. Without this
+# the model asks for "code" (the executable) and the allowlist refuses it.
+APP_ALIASES = {
+    'code': 'vscode', 'vscode': 'vscode', 'visualstudiocode': 'vscode', 'vs': 'vscode',
+    'كود': 'vscode', 'فياسكود': 'vscode',
+    'notepad': 'notepad', 'notepad.exe': 'notepad', 'مفكرة': 'notepad', 'المفكرة': 'notepad',
+    'calc': 'calculator', 'calc.exe': 'calculator', 'calculator': 'calculator',
+    'الحاسبة': 'calculator', 'الآلةالحاسبة': 'calculator', 'آلةحاسبة': 'calculator',
+    'explorer': 'explorer', 'explorer.exe': 'explorer', 'files': 'explorer',
+    'مستكشفالملفات': 'explorer', 'الملفات': 'explorer',
+    'paint': 'paint', 'mspaint': 'paint', 'mspaint.exe': 'paint', 'الرسام': 'paint',
+    'terminal': 'terminal', 'wt': 'terminal', 'wt.exe': 'terminal', 'cmd': 'terminal',
+    'powershell': 'terminal', 'الطرفية': 'terminal', 'التيرمنال': 'terminal',
+    'taskmanager': 'taskmanager', 'taskmgr': 'taskmanager', 'taskmgr.exe': 'taskmanager',
+    'مديرالمهام': 'taskmanager',
+    'settings': 'settings', 'control': 'settings', 'control.exe': 'settings',
+    'الإعدادات': 'settings', 'اعدادات': 'settings',
+}
+
+
+def app_key(argument: str) -> str:
+    """Normalise what was asked for into an APPS key, or '' if it is not allowed."""
+    raw = str(argument or '').strip().lower()
+    for strip in (' ', '\u200f', '\u200e'):
+        raw = raw.replace(strip, '')
+    if raw in APPS:
+        return raw
+    if raw in APP_ALIASES:
+        return APP_ALIASES[raw]
+    if raw.endswith('.exe') and raw[:-4] in APP_ALIASES:
+        return APP_ALIASES[raw[:-4]]
+    return ''
+
 TEXT_EXTENSIONS = ('.txt', '.py', '.md', '.json', '.csv', '.log', '.ini', '.yml', '.yaml')
 MAX_READ_BYTES = 100_000
 MAX_LISTED_ENTRIES = 40
@@ -144,9 +177,10 @@ def execute(tool: str, argument: str = '', approved: bool = False) -> dict:
         return {'reply': 'فتحت الموقع.', 'url': url}
 
     if tool == 'open_app':
-        name = arg.lower().replace(' ', '')
-        if name not in APPS:
-            return {'reply': 'البرنامج غير مدعوم حاليًا: ' + (arg or '(فاضي)')}
+        name = app_key(arg)
+        if not name:
+            return {'reply': 'البرنامج غير مدعوم حاليًا: ' + (arg or '(فاضي)')
+                             + '. المسموح: ' + ', '.join(sorted(APPS))}
         if not approved:
             return {'reply': 'هل تسمح بفتح ' + name + ' على جهازك؟', 'needs_confirmation': True}
         if sys.platform != 'win32':
@@ -159,8 +193,10 @@ def execute(tool: str, argument: str = '', approved: bool = False) -> dict:
 
     if tool == 'list_folder':
         target = _resolve_in_home(arg)
-        if target is None or not target.is_dir():
-            return {'reply': 'المجلد غير متاح. استخدم مسارًا داخل مجلد المستخدم.'}
+        if target is None:
+            return {'reply': 'المسار لازم يكون داخل مجلد المستخدم.'}
+        if not target.is_dir():
+            return {'reply': 'المجلد مش موجود: ' + (arg or '(فاضي)')}
         try:
             entries = sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
         except OSError as exc:

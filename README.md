@@ -19,7 +19,7 @@ The head is built from primitives and turns red while listening:
 | --- | --- |
 | Chat | Gemini answers in Arabic or English, streamed as it is written, with the last 12 messages of the conversation as context |
 | Conversations | Several saved threads in SQLite: new chat, switch, rename by first message, delete |
-| Voice | Browser Web Speech API for recognition, `speechSynthesis` for replies |
+| Voice | Two paths. The server voice loop records in the browser and sends the audio to `/ws/voice`, where Gemini transcribes it and Gemini TTS speaks the answer back (a mic button appears when it is configured). The browser's own Web Speech API stays the fallback |
 | Hologram | A rigged 3D robot head (Three.js + glTF) drawn as a blue hologram: wireframe skin, orbiting particles, floor ring and scanlines. It turns, tilts and breathes, and turns red while listening. `?view=body` shows the whole robot |
 | Who built it | Asked who made, built or developed it, JARVIS names **Omar Waled**, with or without a key |
 | Deterministic commands | "افتح يوتيوب", "ابحث عن ...", "open example.com" work **without** an API key |
@@ -90,10 +90,11 @@ desktop.py              optional PySide6 shell (pip install -r requirements-desk
 web/index.html          the UI shell
 web/app.js              chat, voice loop, settings, command routing
 web/hologram.js         the Three.js hologram: model loading, materials, idle rig, particles
+voice.py                speech in and out: swappable STT/TTS interfaces + Gemini engines
 web/models/             RobotExpressive.glb, the rigged robot head (CC0, see attribution)
 identity.py             the deterministic "who made you" answer
 web/style.css           layout and theme
-tests/                  pytest suite for the tools, the HTTP surface and the phases
+tests/                  pytest suite for the tools, the HTTP surface, the phases and the voice loop
 .github/workflows/      CI: pytest on every push
 ```
 
@@ -127,11 +128,43 @@ There is no shell, no arbitrary code execution, no delete, and no upload. Every
 endpoint that acts is reachable only on loopback, and the server rejects requests
 whose `Host` header is not a loopback name, which blocks DNS-rebinding tricks.
 
+## Voice loop
+
+`/api/voice/status` says whether the server has speech engines. When it does, the
+mic button appears in the input bar and the browser records with `MediaRecorder`
+instead of `SpeechRecognition`:
+
+1. The browser sends `{"type": "start", "mime": "audio/webm"}`, then binary audio
+   frames, then `{"type": "stop"}` on `/ws/voice`.
+2. The server transcribes with Gemini, answers with the same agent loop as the
+   chat (tools, confirmation, memory), and streams `transcript`, `delta`, `tool`,
+   `confirm`, `reply`, `audio` events back.
+3. The audio frame is a WAV the page plays directly, so the reply is spoken by
+   Gemini rather than by the browser's voice.
+
+`voice.py` keeps the two engines behind two small interfaces (`SpeechToText`,
+`TextToSpeech`), so a local Whisper or another TTS can be swapped in without
+touching the socket code. `JARVIS_FAKE_VOICE=1` installs an offline pair (a fixed
+transcript and a tone) so the loop can be exercised without a key or a microphone.
+
+Models are configurable, because Google retires them:
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `GEMINI_MODEL` | `gemini-flash-lite-latest` | the chat and tool-calling model |
+| `GEMINI_FALLBACK_MODELS` | `gemini-3.1-flash-lite,gemini-flash-latest` | tried when the first is busy (503/504) or retired (404) |
+| `GEMINI_STT_MODEL` | `gemini-flash-lite-latest` | speech to text |
+| `GEMINI_TTS_MODEL` | `gemini-3.8-flash-tts` | text to speech |
+
+The old default, `gemini-2.5-flash`, now answers 404 for a new key ("no longer
+available to new users"), so a pinned model name is a bug waiting to happen; the
+fallback chain is what keeps the app working when one is retired.
+
 ## What was verified, and what was not
 
 Verified on a Linux machine:
 
-- `pytest`: 138 tests covering every tool, the allowlist, path traversal (including
+- `pytest`: 169 tests covering every tool, the allowlist, path traversal (including
   a symlink escape), the private-address blocklist, the confirmation flow, the
   no-key failure paths, the Host-header guard, the "who made you" answer in both
   languages, the streaming endpoints, conversation scoping, the demo guard, the
@@ -164,6 +197,11 @@ Not verified here, and needs the owner's machine:
   good look on a wide screen and a small one on a phone.
 - The installed-app (PWA) shell is registered and caches the page for offline
   reloads, but chat and tools still need the local server running.
+- The voice loop was verified end to end with a fake microphone (a tone, not
+  speech): the socket, the transcription call, the agent turn and the spoken
+  reply all ran against the real API. Transcription *quality* on real speech was
+  only checked by feeding the TTS output back into the STT, which came back
+  word-for-word; nobody has spoken into a real microphone yet.
 - Browser speech recognition works best in Chrome or Edge, may stop on its own,
   and is not reliable inside Qt WebEngine.
 - The top navigation items (Chat, Apps, Analysis, Tools) are decorative labels;

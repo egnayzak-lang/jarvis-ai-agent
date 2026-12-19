@@ -181,6 +181,10 @@ def conn() -> sqlite3.Connection:
         'id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, '
         'created_at TEXT NOT NULL, updated_at TEXT NOT NULL)'
     )
+    connection.execute(
+        'CREATE TABLE IF NOT EXISTS memories ('
+        'id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL, created_at TEXT NOT NULL)'
+    )
     columns = {row['name'] for row in connection.execute('PRAGMA table_info(messages)')}
     if 'conversation_id' not in columns:
         connection.execute('ALTER TABLE messages ADD COLUMN conversation_id INTEGER')
@@ -364,6 +368,45 @@ def clear(conversation_id: int | None = None):
     return {'ok': True}
 
 
+# -------------------------------------------------------------------- memories
+class MemoryIn(BaseModel):
+    text: str = Field(min_length=1, max_length=500)
+
+
+def recent_memories(limit: int = 12) -> list[dict]:
+    with closing(conn()) as c:
+        rows = c.execute(
+            'SELECT id, text, created_at FROM memories ORDER BY id DESC LIMIT ?', (limit,)
+        ).fetchall()
+    return [dict(row) for row in reversed(rows)]
+
+
+def remember(text: str) -> dict:
+    text = (text or '').strip()
+    if not text:
+        return {'reply': 'مفيش حاجة أحفظها.'}
+    with closing(conn()) as c, c:
+        c.execute('INSERT INTO memories (text, created_at) VALUES (?,?)', (text[:500], _now()))
+    return {'reply': 'حفظت: ' + text[:120]}
+
+
+@app.get('/api/memories')
+def list_memories():
+    return recent_memories(limit=50)
+
+
+@app.post('/api/memories')
+def add_memory(payload: MemoryIn):
+    return remember(payload.text)
+
+
+@app.delete('/api/memories/{memory_id}')
+def delete_memory(memory_id: int):
+    with closing(conn()) as c, c:
+        c.execute('DELETE FROM memories WHERE id=?', (memory_id,))
+    return {'ok': True}
+
+
 # ------------------------------------------------------------------------ chat
 class ChatIn(BaseModel):
     message: str = Field(min_length=1, max_length=5000)
@@ -389,7 +432,12 @@ def build_prompt(message: str, conversation_id: int | None) -> str:
         ('المستخدم' if row['role'] == 'user' else 'JARVIS') + ': ' + row['content']
         for row in previous
     )
-    return SYSTEM_PROMPT + '\n' + context + '\nالمستخدم: ' + message
+    notes = recent_memories()
+    memory_block = ''
+    if notes:
+        memory_block = ('\nحاجات المستخدم طلب منك تفتكرها: '
+                        + ' | '.join(row['text'] for row in notes))
+    return SYSTEM_PROMPT + memory_block + '\n' + context + '\nالمستخدم: ' + message
 
 
 @app.post('/api/chat')
@@ -626,12 +674,173 @@ def list_tools():
 
 
 # ------------------------------------------------------- Gemini tool routing
+TOOL_DESCRIPTIONS = {
+    'search_web': 'Search the web for a topic and open the results in a browser tab.',
+    'open_website': 'Open a public https website in a browser tab.',
+    'open_app': "Launch one allowlisted program on the user's Windows machine.",
+    'list_folder': 'List the contents of a folder inside the user home directory.',
+    'read_text': 'Read a small text file inside the user home directory.',
+    'save_note': 'Save a note to a file on the computer.',
+    'remember': 'Store a fact the user wants JARVIS to keep for later conversations.',
+}
+ALL_TOOLS = list(TOOL_NAMES) + ['remember']
+
+
+def gemini_tools():
+    """The tool schema Gemini receives. One string argument per tool."""
+    from google.genai import types
+    declarations = [
+        types.FunctionDeclaration(
+            name=name,
+            description=TOOL_DESCRIPTIONS[name],
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    'argument': types.Schema(
+                        type=types.Type.STRING,
+                        description='The single argument this tool needs.',
+                    )
+                },
+                required=['argument'],
+            ),
+        )
+        for name in ALL_TOOLS
+    ]
+    return [types.Tool(function_declarations=declarations)]
+
+
+def _call_name(call) -> str:
+    name = getattr(call, 'name', None)
+    if name is None and isinstance(call, dict):
+        name = call.get('name')
+    return str(name or '')
+
+
+def _call_argument(call) -> str:
+    args = getattr(call, 'args', None)
+    if args is None and isinstance(call, dict):
+        args = call.get('args')
+    if isinstance(args, dict):
+        for key in ('argument', 'query', 'path', 'text', 'name'):
+            if args.get(key):
+                return str(args[key])
+        return ''
+    return str(args or '')
+
+
+def run_tool(name: str, argument: str, approved: bool = False) -> dict:
+    """Execute one tool, honouring demo mode and the confirmation rules."""
+    if name == 'remember':
+        return remember(argument)
+    if demo_mode() and name in DEMO_BLOCKED:
+        return {'reply': DEMO_REPLY, 'blocked': True}
+    return execute_agent_tool(name, argument, approved)
+
+
+def agent_events(message: str, conversation_id: int | None):
+    """Yield the whole answer as events: delta, tool, confirm, done, no_key, error."""
+    known = identity.answer_for(message)
+    if known:
+        cid = save('user', message, conversation_id)
+        save('assistant', known, cid)
+        yield {'delta': known}
+        yield {'done': True, 'conversation_id': cid, 'tools': []}
+        return
+
+    key = get_api_key()
+    if not key:
+        yield {'no_key': True, 'reply': 'أضف مفتاح Gemini من Settings لتفعيل فهم الأوامر.'}
+        return
+
+    try:
+        from google import genai
+        from google.genai import types
+    except Exception:
+        yield {'error': 'مكتبة Gemini مش متاحة على السيرفر.'}
+        return
+
+    prompt = build_prompt(message, conversation_id)
+    client = genai.Client(api_key=key)
+    text_parts: list[str] = []
+    traces: list[dict] = []
+    try:
+        config = types.GenerateContentConfig(tools=gemini_tools(), temperature=0.3)
+        for chunk in client.models.generate_content_stream(
+            model=DEFAULT_MODEL, contents=prompt, config=config
+        ):
+            text = getattr(chunk, 'text', '') or ''
+            if text:
+                text_parts.append(text)
+                yield {'delta': text}
+            for call in (getattr(chunk, 'function_calls', None) or []):
+                name = _call_name(call)
+                argument = _call_argument(call)
+                if name not in ALL_TOOLS:
+                    continue
+                result = run_tool(name, argument)
+                if result.get('needs_confirmation'):
+                    # The browser asks the user, then posts back to /api/agent.
+                    yield {'confirm': {'tool': name, 'argument': argument,
+                                       'reply': result['reply']}}
+                    return
+                trace = {'tool': name, 'argument': argument,
+                         'reply': result.get('reply', '')}
+                traces.append(trace)
+                yield {'tool': trace}
+
+        if traces:
+            # One more turn so the model can word the result for the user.
+            follow_up = (
+                prompt
+                + '\n\n' + '\n'.join(
+                    'نتيجة ' + t['tool'] + ': ' + t['reply'][:600] for t in traces
+                )
+                + '\nاكتب للمستخدم رد قصير يوضح النتيجة دي.'
+            )
+            for chunk in client.models.generate_content_stream(
+                model=DEFAULT_MODEL, contents=follow_up,
+                config=types.GenerateContentConfig(temperature=0.3),
+            ):
+                text = getattr(chunk, 'text', '') or ''
+                if text:
+                    text_parts.append(text)
+                    yield {'delta': text}
+    except Exception:
+        yield {'error': 'تعذر الاتصال بـGemini. تأكد من المفتاح والإنترنت واسم الموديل.'}
+        return
+
+    answer = ''.join(text_parts).strip()
+    if not answer:
+        answer = 'نفذت الطلب.' if traces else 'لم أتمكن من إنشاء رد. حاول مرة أخرى.'
+        yield {'delta': answer}
+    cid = save('user', message, conversation_id)
+    save('assistant', answer, cid)
+    yield {'done': True, 'conversation_id': cid, 'tools': traces}
+
+
 class AgentIn(BaseModel):
     message: str = Field(min_length=1, max_length=2000)
     approved: bool = False
     tool: str = ''
     argument: str = ''
     conversation_id: int | None = None
+
+
+@app.post('/api/agent/stream')
+def agent_stream(payload: AgentIn):
+    """One model call for a message: text streams, tool calls are executed."""
+    message = payload.message.strip()
+    if not message:
+        raise HTTPException(400, 'Empty message')
+
+    def stream():
+        for event in agent_events(message, payload.conversation_id):
+            if event.get('no_key'):
+                yield _event({'error': event['reply']})
+                continue
+            yield _event(event)
+
+    return StreamingResponse(stream(), media_type='text/event-stream', headers=_sse_headers())
 
 
 @app.post('/api/agent')
@@ -643,38 +852,30 @@ def agent(payload: AgentIn):
             return {'matched': True, 'kind': 'error', 'reply': DEMO_REPLY}
         return {'matched': True, 'tool': payload.tool,
                 **execute_agent_tool(payload.tool, payload.argument, True)}
-    key = get_api_key()
-    if not key:
-        return {'matched': False, 'reply': 'أضف مفتاح Gemini من Settings لتفعيل فهم الأوامر.'}
-    try:
-        from google import genai
-        from google.genai import types
-        prompt = (
-            'You route Windows assistant requests. Respond ONLY as JSON with keys tool, argument. '
-            'Valid tools: ' + ', '.join(TOOL_NAMES) + ', chat. '
-            'For open_app use only ' + ', '.join(sorted(APPS)) + '. '
-            'For open_website use a public HTTPS website domain/URL. '
-            'For list_folder/read_text paths must be relative to user home. '
-            'If a request is a question or no tool fits choose chat. '
-            'Never choose shell commands or pretend to execute unsupported actions. '
-            'User request in Arabic or English: ' + payload.message
-        )
-        result = genai.Client(api_key=key).models.generate_content(
-            model=DEFAULT_MODEL,
-            contents=prompt,
-            config=types.GenerateContentConfig(response_mime_type='application/json', temperature=0),
-        )
-        plan = json.loads(result.text or '{}')
-    except Exception:
-        raise HTTPException(502, 'تعذر تحليل الأمر باستخدام Gemini. تحقق من المفتاح والاتصال.')
-    tool = str(plan.get('tool', 'chat'))
-    argument = str(plan.get('argument', ''))
-    if tool not in TOOL_NAMES:
-        return {'matched': False}
-    if demo_mode() and tool in DEMO_BLOCKED:
-        return {'matched': True, 'kind': 'error', 'tool': tool, 'reply': DEMO_REPLY}
-    return {'matched': True, 'tool': tool, 'argument': argument,
-            **execute_agent_tool(tool, argument)}
+
+    message = payload.message.strip()
+    if not message:
+        raise HTTPException(400, 'Empty message')
+    reply, tools, confirm, error, no_key = '', [], None, None, None
+    for event in agent_events(message, payload.conversation_id):
+        if 'delta' in event:
+            reply += event['delta']
+        elif 'tool' in event:
+            tools.append(event['tool'])
+        elif 'confirm' in event:
+            confirm = event['confirm']
+        elif 'error' in event:
+            error = event['error']
+        elif 'no_key' in event:
+            no_key = event['reply']
+    if no_key:
+        return {'matched': False, 'reply': no_key}
+    if error:
+        raise HTTPException(502, error)
+    if confirm:
+        return {'matched': True, 'needs_confirmation': True, **confirm}
+    return {'matched': True, 'kind': 'tool' if tools else 'chat',
+            'reply': reply, 'tools': tools}
 
 
 if __name__ == '__main__':  # pragma: no cover - convenience entry point

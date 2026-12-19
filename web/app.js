@@ -69,9 +69,10 @@ async function request(path, method, body) {
 
 const post = (path, body) => request(path, 'POST', body);
 
-// Server-sent events: the answer appears while the model is still writing it.
-async function streamChat(message, onDelta) {
-  const res = await fetch('/api/chat/stream', {
+// One model call per message: text arrives as server-sent events while the
+// model writes it, and tool calls come back as events the UI can show.
+async function streamAgent(message, handlers) {
+  const res = await fetch('/api/agent/stream', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ message, conversation_id: conversationId }),
@@ -87,7 +88,6 @@ async function streamChat(message, onDelta) {
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
-  let answer = '';
   for (;;) {
     const { value, done } = await reader.read();
     if (done) break;
@@ -104,18 +104,25 @@ async function streamChat(message, onDelta) {
         continue;
       }
       if (evt.error) throw Error(evt.error);
-      if (evt.delta) {
-        answer += evt.delta;
-        onDelta(answer);
-      }
+      if (evt.delta && handlers.delta) handlers.delta(evt.delta);
+      if (evt.tool && handlers.tool) handlers.tool(evt.tool);
+      if (evt.confirm && handlers.confirm) handlers.confirm(evt.confirm);
       if (evt.done) {
         if (evt.conversation_id) conversationId = evt.conversation_id;
-        loadConversations();
-        return answer;
+        return evt;
       }
     }
   }
-  return answer;
+  return null;
+}
+
+function toolLine(trace) {
+  const line = document.createElement('div');
+  line.className = 'tool-line';
+  line.textContent = '⚙ ' + trace.tool + (trace.argument ? ' · ' + trace.argument : '');
+  line.title = trace.reply || '';
+  messages.appendChild(line);
+  messages.scrollTop = messages.scrollHeight;
 }
 
 function speak(text) {
@@ -276,40 +283,46 @@ async function send(text, preOpened) {
       return;
     }
 
-    // 3) Gemini routing for free-form requests.
-    a = await post('/api/agent', { message: original, conversation_id: conversationId });
-    if (a.matched) {
-      if (a.needs_confirmation) {
-        if (window.confirm(a.reply)) {
-          a = await post('/api/agent', {
-            message: original,
-            approved: true,
-            tool: a.tool,
-            argument: a.argument,
-            conversation_id: conversationId,
-          });
-        } else {
-          a = { reply: 'تم إلغاء التنفيذ.' };
-        }
+    // 3) One model call: streaming text, tool calls, or a confirmation request.
+    wait.textContent = '';
+    let answer = '';
+    let pending = null;
+    const result = await streamAgent(original, {
+      delta: (chunk) => {
+        answer += chunk;
+        wait.textContent = answer;
+        messages.scrollTop = messages.scrollHeight;
+      },
+      tool: (trace) => toolLine(trace),
+      confirm: (request) => {
+        pending = request;
+      },
+    });
+
+    if (pending) {
+      if (!window.confirm(pending.reply)) {
+        wait.textContent = 'تم إلغاء التنفيذ.';
+        return;
       }
-      if (a.url) {
-        usedPreOpen = true;
-        if (openUrl(a.url, preOpened)) a.reply += ' (اتفتح في تبويب جديد)';
-        else addLink(wait, a.url);
-      }
-      wait.textContent = a.reply;
-      speak(a.reply);
+      const done = await post('/api/agent', {
+        message: original,
+        approved: true,
+        tool: pending.tool,
+        argument: pending.argument,
+        conversation_id: conversationId,
+      });
+      toolLine({ tool: pending.tool, argument: pending.argument, reply: done.reply });
+      wait.textContent = done.reply;
+      speak(done.reply);
       return;
     }
 
-    // 4) Plain conversation, streamed.
-    wait.textContent = '';
-    const answer = await streamChat(original, (partial) => {
-      wait.textContent = partial;
-      messages.scrollTop = messages.scrollHeight;
-    });
-    if (!answer) wait.textContent = '⚠ مفيش رد من الموديل.';
-    else speak(answer);
+    if (!answer) {
+      wait.textContent = '⚠ مفيش رد من الموديل.';
+    } else {
+      speak(answer);
+    }
+    if (result && result.tools && result.tools.length) loadConversations();
   } catch (e) {
     wait.textContent = '⚠ ' + e.message;
     mode('idle');

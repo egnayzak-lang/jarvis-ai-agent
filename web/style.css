@@ -17,3 +17,10 @@
 .conv .del{opacity:.45;border:0;background:transparent;color:inherit;cursor:pointer;font-size:15px;line-height:1;padding:0 2px}
 .conv .del:hover{opacity:1;color:#ff7373}
 .conv-empty{color:#5d84a3;font-size:12px;padding:6px 8px}
+
+/* a tool call, shown as its own line in the transcript */
+.tool-line{font-size:11.5px;color:#6fc8f0;background:#072033;border:1px solid #12405e;
+  border-radius:8px;padding:4px 9px;align-self:flex-start;max-width:85%;
+  font-family:ui-monospace,Consolas,monospace;direction:ltr;text-align:left;
+  overflow-wrap:anywhere}
+.tool-line::before{content:""}

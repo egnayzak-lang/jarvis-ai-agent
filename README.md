@@ -24,6 +24,8 @@ The head is built from primitives and turns red while listening:
 | Who built it | Asked who made, built or developed it, JARVIS names **Omar Waled**, with or without a key |
 | Deterministic commands | "افتح يوتيوب", "ابحث عن ...", "open example.com" work **without** an API key |
 | Local tools | Open an allowlisted app, list a folder, read a small text file, save a note |
+| Tool calling | Gemini picks tools through the function-calling API, not a JSON prompt, and each call shows as a line in the transcript |
+| Memory | `remember` stores a fact in SQLite and every later prompt carries the most recent ones |
 | History | Every message is stored locally in `jarvis_history.db`; one click clears it |
 | Desktop shell | Optional PySide6 window that serves the same app on a random loopback port |
 
@@ -98,11 +100,15 @@ Request flow for a typed or spoken message (all of it recorded in the current
 conversation):
 
 1. `/api/action` — deterministic patterns. Known sites, allowlisted apps (with a
-   confirmation), `ابحث عن ...`, or a typed public domain. No model involved.
-2. `/api/agent` — Gemini picks one tool from a fixed list and fills one argument;
-   the server validates the choice and the argument before running anything.
-3. `/api/chat/stream` — plain conversation, streamed to the page as server-sent
-   events (`/api/chat` returns the same answer in one piece).
+   confirmation), `ابحث عن ...`, or a typed public domain. No model involved, and
+   it answers with no key set.
+2. `/api/agent/stream` — one model call with the function schema attached. Text
+   arrives as server-sent events while it is written; if the model calls a tool
+   the server runs it, emits a `tool` event, then asks for one more turn to word
+   the result. A tool that needs the user's approval stops the stream with a
+   `confirm` event and the page posts back to `/api/agent`.
+3. `/api/agent` (no streaming) returns the same answer in one piece for scripts.
+   `/api/chat` and `/api/chat/stream` answer a plain question without tools.
 
 ## The tools and their limits
 
@@ -114,6 +120,7 @@ conversation):
 | `list_folder` | List up to 40 entries | Path resolved against `$HOME`; anything outside it is refused |
 | `read_text` | Read up to 100 KB | Same path rule, plus an extension allowlist; `.env` and key files are not readable |
 | `save_note` | Write a `.txt` note | Confirmation first; fixed folder (`Documents/JARVIS_Notes`), generated filename |
+| `remember` | Store a fact in SQLite | 500 characters, listed and deletable from `/api/memories` |
 
 There is no shell, no arbitrary code execution, no delete, and no upload. Every
 endpoint that acts is reachable only on loopback, and the server rejects requests
@@ -123,11 +130,11 @@ whose `Host` header is not a loopback name, which blocks DNS-rebinding tricks.
 
 Verified on a Linux machine:
 
-- `pytest`: 124 tests covering every tool, the allowlist, path traversal (including
+- `pytest`: 138 tests covering every tool, the allowlist, path traversal (including
   a symlink escape), the private-address blocklist, the confirmation flow, the
   no-key failure paths, the Host-header guard, the "who made you" answer in both
-  languages, the streaming endpoint, conversation scoping, the demo guard and the
-  rate limit.
+  languages, the streaming endpoints, conversation scoping, the demo guard, the
+  rate limit, function-call execution, the confirmation hand-off and memory.
 - The web UI in headless Chrome: page load, layout at 1440×900 and 390×844, the
   Three.js head rendering and staying centred at both widths, the idle, listening
   and speaking colour states, chat with no key (a clean Arabic message, not a
@@ -137,8 +144,10 @@ Verified on a Linux machine:
 
 Not verified here, and needs the owner's machine:
 
-- A real Gemini key and therefore a real answer, real tool routing, and a real
-  speech reply.
+- A real Gemini key and therefore a real answer, real tool selection by the model,
+  and a real speech reply. The function-calling path is tested against a fake
+  client that returns the same shape the SDK does, which proves the wiring, not
+  the model's judgement.
 - Launching Windows programs: the launch path is unit-tested with a stubbed
   `subprocess.Popen`, never on real Windows.
 - The PySide6 desktop shell (not installed in this environment).

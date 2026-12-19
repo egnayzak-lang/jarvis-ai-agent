@@ -4,3 +4,16 @@
 .hologram-canvas{position:absolute;inset:0;width:100%;height:100%;display:block;z-index:1}.robot-fallback{position:absolute;inset:0;display:grid;place-items:center;font-size:160px;color:#00bfff;text-shadow:0 0 45px #00aaff;animation:idle 4s infinite}.robot-stage .glow,.robot-stage .indicator{z-index:3;pointer-events:none}.session-toggle{background:#07395b;color:#bdeaff;border:1px solid #1784b5;border-radius:9px;padding:10px;cursor:pointer}.session-toggle.active{background:#7e1821;color:white;border-color:#ff4141}.robot-stage.listening .robot-fallback{color:#ff3030;text-shadow:0 0 45px #ff3333}.robot-stage.speaking .robot-fallback{animation:speak .45s infinite}.top nav{align-items:center}
 
 .bubble-link{color:#6ad7ff;font-size:13px;text-decoration:underline;overflow-wrap:anywhere}
+
+/* conversation history list */
+.nav-title{margin-top:6px}
+.conversations{display:flex;flex-direction:column;gap:3px;max-height:200px;overflow:auto;padding:0 2px 8px}
+.conv{display:flex;align-items:center;gap:6px;font:inherit;font-size:12px;color:#a8cbe5;
+  background:transparent;border:1px solid transparent;border-radius:8px;padding:7px 8px;
+  cursor:pointer;text-align:right;direction:rtl}
+.conv:hover{background:#08213a}
+.conv.active{background:#0b2c4a;border-color:#1784b5;color:#dff2ff}
+.conv span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.conv .del{opacity:.45;border:0;background:transparent;color:inherit;cursor:pointer;font-size:15px;line-height:1;padding:0 2px}
+.conv .del:hover{opacity:1;color:#ff7373}
+.conv-empty{color:#5d84a3;font-size:12px;padding:6px 8px}

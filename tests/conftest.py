@@ -24,6 +24,13 @@ def isolated_home(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def reset_rate_limit():
+    server._HITS.clear()
+    yield
+    server._HITS.clear()
+
+
+@pytest.fixture(autouse=True)
 def no_api_key(monkeypatch):
     monkeypatch.delenv('GEMINI_API_KEY', raising=False)
     monkeypatch.setattr(server, 'stored_key', lambda: '')

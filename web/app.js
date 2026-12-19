@@ -3,6 +3,7 @@ const $ = (id) => document.getElementById(id);
 const messages = $('messages');
 const stage = $('stage');
 let busy = false;
+let conversationId = null;
 
 function mode(m) {
   stage.classList.remove('listening', 'speaking');
@@ -68,6 +69,55 @@ async function request(path, method, body) {
 
 const post = (path, body) => request(path, 'POST', body);
 
+// Server-sent events: the answer appears while the model is still writing it.
+async function streamChat(message, onDelta) {
+  const res = await fetch('/api/chat/stream', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ message, conversation_id: conversationId }),
+  });
+  if (!res.ok) {
+    let detail = 'خطأ من السيرفر (' + res.status + ')';
+    try {
+      const j = await res.json();
+      detail = j.detail || detail;
+    } catch {}
+    throw Error(detail);
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let answer = '';
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let cut;
+    while ((cut = buffer.indexOf('\n\n')) >= 0) {
+      const raw = buffer.slice(0, cut).trim();
+      buffer = buffer.slice(cut + 2);
+      if (!raw.startsWith('data:')) continue;
+      let evt;
+      try {
+        evt = JSON.parse(raw.slice(5).trim());
+      } catch {
+        continue;
+      }
+      if (evt.error) throw Error(evt.error);
+      if (evt.delta) {
+        answer += evt.delta;
+        onDelta(answer);
+      }
+      if (evt.done) {
+        if (evt.conversation_id) conversationId = evt.conversation_id;
+        loadConversations();
+        return answer;
+      }
+    }
+  }
+  return answer;
+}
+
 function speak(text) {
   if (!$('speak').checked || !('speechSynthesis' in window)) {
     mode('idle');
@@ -92,16 +142,85 @@ function speak(text) {
   speechSynthesis.speak(u);
 }
 
+// ------------------------------------------------------------- conversations
+async function loadConversations() {
+  const list = $('conversations');
+  if (!list) return;
+  try {
+    const rows = await (await fetch('/api/conversations')).json();
+    list.replaceChildren();
+    if (!rows.length) {
+      const empty = document.createElement('div');
+      empty.className = 'conv-empty';
+      empty.textContent = 'مفيش محادثات لسه';
+      list.appendChild(empty);
+      return;
+    }
+    for (const row of rows) {
+      const item = document.createElement('div');
+      item.className = 'conv' + (row.id === conversationId ? ' active' : '');
+      const label = document.createElement('span');
+      label.textContent = row.title || 'محادثة';
+      label.title = row.title || '';
+      const del = document.createElement('button');
+      del.className = 'del';
+      del.type = 'button';
+      del.textContent = '×';
+      del.title = 'احذف المحادثة';
+      del.onclick = async (e) => {
+        e.stopPropagation();
+        if (!confirm('تحذف المحادثة دي؟')) return;
+        await fetch('/api/conversations/' + row.id, { method: 'DELETE' });
+        if (conversationId === row.id) {
+          conversationId = null;
+          messages.replaceChildren();
+          bubble('assistant', 'بدأنا محادثة جديدة.');
+        }
+        loadConversations();
+      };
+      item.append(label, del);
+      item.onclick = () => openConversation(row.id);
+      list.appendChild(item);
+    }
+  } catch {
+    list.replaceChildren();
+  }
+}
+
+async function openConversation(id) {
+  conversationId = id;
+  const rows = await (await fetch('/api/history?conversation_id=' + id)).json();
+  messages.replaceChildren();
+  if (!rows.length) bubble('assistant', 'محادثة جديدة.');
+  rows.forEach((m) => bubble(m.role, m.content));
+  loadConversations();
+}
+
+async function newChat() {
+  const created = await post('/api/conversations', { title: '' });
+  conversationId = created.id;
+  messages.replaceChildren();
+  bubble('assistant', 'بدأنا محادثة جديدة.');
+  loadConversations();
+  $('input').focus();
+}
+
 async function init() {
   try {
-    const [s, h] = await Promise.all([fetch('/api/status'), fetch('/api/history')]);
+    const [s, convs] = await Promise.all([fetch('/api/status'), fetch('/api/conversations')]);
     if (!s.ok) throw Error('status ' + s.status);
     const status = await s.json();
     $('state').textContent = '● Online';
     $('statusText').textContent = status.ai_configured
       ? 'Gemini configured · Voice ready'
       : 'أضف Gemini API Key للمحادثة';
-    (await h.json()).forEach((m) => bubble(m.role, m.content));
+    const rows = await convs.json();
+    if (rows.length) {
+      conversationId = rows[0].id;
+      const history = await (await fetch('/api/history?conversation_id=' + conversationId)).json();
+      history.forEach((m) => bubble(m.role, m.content));
+    }
+    loadConversations();
   } catch {
     $('state').textContent = 'السيرفر غير متصل';
     $('statusText').textContent = 'السيرفر غير متصل. شغّل run_web.bat تاني.';
@@ -135,11 +254,11 @@ async function send(text, preOpened) {
 
     // 2) Deterministic commands (open a known site or app, search, open a domain).
     //    These work without a Gemini key, so they are tried first.
-    let a = await post('/api/action', { message: original });
+    let a = await post('/api/action', { message: original, conversation_id: conversationId });
     if (a.matched) {
       if (a.kind === 'confirm') {
         if (window.confirm(a.reply)) {
-          a = await post('/api/action', { message: original, confirm: true });
+          a = await post('/api/action', { message: original, confirm: true, conversation_id: conversationId });
         } else {
           a = { reply: 'تم إلغاء الأمر.' };
         }
@@ -152,12 +271,13 @@ async function send(text, preOpened) {
       }
       wait.textContent = a.reply;
       if (a.kind === 'website' && a.url && !opened) addLink(wait, a.url);
+      loadConversations();
       speak(a.reply);
       return;
     }
 
     // 3) Gemini routing for free-form requests.
-    a = await post('/api/agent', { message: original });
+    a = await post('/api/agent', { message: original, conversation_id: conversationId });
     if (a.matched) {
       if (a.needs_confirmation) {
         if (window.confirm(a.reply)) {
@@ -166,6 +286,7 @@ async function send(text, preOpened) {
             approved: true,
             tool: a.tool,
             argument: a.argument,
+            conversation_id: conversationId,
           });
         } else {
           a = { reply: 'تم إلغاء التنفيذ.' };
@@ -181,10 +302,14 @@ async function send(text, preOpened) {
       return;
     }
 
-    // 4) Plain conversation.
-    const data = await post('/api/chat', { message: original });
-    wait.textContent = data.reply;
-    speak(data.reply);
+    // 4) Plain conversation, streamed.
+    wait.textContent = '';
+    const answer = await streamChat(original, (partial) => {
+      wait.textContent = partial;
+      messages.scrollTop = messages.scrollHeight;
+    });
+    if (!answer) wait.textContent = '⚠ مفيش رد من الموديل.';
+    else speak(answer);
   } catch (e) {
     wait.textContent = '⚠ ' + e.message;
     mode('idle');
@@ -205,12 +330,7 @@ $('form').addEventListener('submit', (e) => {
 document.querySelectorAll('[data-command]').forEach((b) => {
   b.onclick = () => send(b.dataset.command, preOpenFor(b.dataset.command));
 });
-$('clear').onclick = async () => {
-  if (!confirm('تمسح المحادثات؟')) return;
-  await fetch('/api/history', { method: 'DELETE' });
-  messages.replaceChildren();
-  bubble('assistant', 'بدأنا محادثة جديدة.');
-};
+$('clear').onclick = () => newChat();
 
 // Hands-free session after one user gesture. Speech recognition can stop or be
 // unavailable, so it restarts only while the session is on.

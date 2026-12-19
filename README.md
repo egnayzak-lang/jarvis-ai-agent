@@ -17,7 +17,8 @@ The head is built from primitives and turns red while listening:
 
 | Area | Behaviour |
 | --- | --- |
-| Chat | Gemini answers in Arabic or English, with the last 12 messages as context |
+| Chat | Gemini answers in Arabic or English, streamed as it is written, with the last 12 messages of the conversation as context |
+| Conversations | Several saved threads in SQLite: new chat, switch, rename by first message, delete |
 | Voice | Browser Web Speech API for recognition, `speechSynthesis` for replies |
 | Hologram | Procedural 3D head and bust (Three.js) that turns, tilts and breathes, and turns red while listening |
 | Who built it | Asked who made, built or developed it, JARVIS names **Omar Waled**, with or without a key |
@@ -62,10 +63,26 @@ On a Linux box without a Secret Service backend, `keyring` is unavailable, so th
 Settings page refuses to store a key and tells you to use `.env` instead. That is
 deliberate: the app never writes a secret into a plain file it manages itself.
 
+## Running a public demo safely
+
+`JARVIS_DEMO_MODE=1` turns the app into a read-only demo: the tools that act on
+the machine (`open_app`, `save_note`, `list_folder`, `read_text`) are refused with
+an explanation, while chat, the deterministic commands and opening websites keep
+working. It exists because those tools run on whatever machine serves the page, so
+a hosted copy must never be allowed to run them. The repo ships no hosting config;
+this is the switch you need if you ever put it online.
+
+```
+JARVIS_DEMO_MODE=1 JARVIS_RATE_LIMIT=40 uvicorn server:app --host 127.0.0.1 --port 8000
+```
+
+`JARVIS_RATE_LIMIT` caps API requests per IP per minute (off by default). A CI
+workflow runs the test suite on every push to `main`.
+
 ## How it is put together
 
 ```
-server.py               FastAPI app: pages, chat, history, actions, key storage
+server.py               FastAPI app: pages, chat, streaming, conversations, actions, keys
 agent_tools.py          the constrained tools and every guard they rely on
 desktop.py              optional PySide6 shell (pip install -r requirements-desktop.txt)
 web/index.html          the UI shell
@@ -73,16 +90,19 @@ web/app.js              chat, voice loop, settings, command routing
 web/hologram.js         the Three.js head, bust and particles
 identity.py             the deterministic "who made you" answer
 web/style.css           layout and theme
-tests/                  pytest suite for the tools and the HTTP surface
+tests/                  pytest suite for the tools, the HTTP surface and the phases
+.github/workflows/      CI: pytest on every push
 ```
 
-Request flow for a typed or spoken message:
+Request flow for a typed or spoken message (all of it recorded in the current
+conversation):
 
 1. `/api/action` — deterministic patterns. Known sites, allowlisted apps (with a
    confirmation), `ابحث عن ...`, or a typed public domain. No model involved.
 2. `/api/agent` — Gemini picks one tool from a fixed list and fills one argument;
    the server validates the choice and the argument before running anything.
-3. `/api/chat` — plain conversation.
+3. `/api/chat/stream` — plain conversation, streamed to the page as server-sent
+   events (`/api/chat` returns the same answer in one piece).
 
 ## The tools and their limits
 
@@ -103,10 +123,11 @@ whose `Host` header is not a loopback name, which blocks DNS-rebinding tricks.
 
 Verified on a Linux machine:
 
-- `pytest`: 101 tests covering every tool, the allowlist, path traversal (including
+- `pytest`: 124 tests covering every tool, the allowlist, path traversal (including
   a symlink escape), the private-address blocklist, the confirmation flow, the
-  no-key failure paths, the Host-header guard, and the "who made you" answer in
-  both languages.
+  no-key failure paths, the Host-header guard, the "who made you" answer in both
+  languages, the streaming endpoint, conversation scoping, the demo guard and the
+  rate limit.
 - The web UI in headless Chrome: page load, layout at 1440×900 and 390×844, the
   Three.js head rendering and staying centred at both widths, the idle, listening
   and speaking colour states, chat with no key (a clean Arabic message, not a
@@ -135,7 +156,8 @@ Not verified here, and needs the owner's machine:
   the left sidebar and the right panel are the working controls.
 - `open_app` depends on the program being on `PATH`; VS Code in particular needs
   the `code` command installed.
-- Chat history is one local SQLite file with no encryption.
+- Chat history is one local SQLite file with no encryption, and the conversation
+  list is capped at the 50 most recent threads.
 
 ## License and attribution
 

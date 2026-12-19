@@ -1,7 +1,7 @@
 # JARVIS AI
 
 A local desktop assistant: a FastAPI server, a browser UI with a 3D hologram
-character and speech, an optional native Windows shell, local chat history in
+head and speech, an optional native Windows shell, local chat history in
 SQLite, and a small set of constrained computer actions that ask for
 confirmation before they run.
 
@@ -9,13 +9,18 @@ Built and designed by **Omar Waled**.
 
 ![The JARVIS AI web interface](docs/screenshots/ui-idle.jpg)
 
+The head is built from primitives and turns red while listening:
+
+![The head in its listening state](docs/screenshots/head-listening.jpg)
+
 ## What it does
 
 | Area | Behaviour |
 | --- | --- |
 | Chat | Gemini answers in Arabic or English, with the last 12 messages as context |
 | Voice | Browser Web Speech API for recognition, `speechSynthesis` for replies |
-| Hologram | Procedural 3D character (Three.js) that idles, leans, and turns red while listening |
+| Hologram | Procedural 3D head and bust (Three.js) that turns, tilts and breathes, and turns red while listening |
+| Who built it | Asked who made, built or developed it, JARVIS names **Omar Waled**, with or without a key |
 | Deterministic commands | "افتح يوتيوب", "ابحث عن ...", "open example.com" work **without** an API key |
 | Local tools | Open an allowlisted app, list a folder, read a small text file, save a note |
 | History | Every message is stored locally in `jarvis_history.db`; one click clears it |
@@ -65,7 +70,8 @@ agent_tools.py          the constrained tools and every guard they rely on
 desktop.py              optional PySide6 shell (pip install -r requirements-desktop.txt)
 web/index.html          the UI shell
 web/app.js              chat, voice loop, settings, command routing
-web/hologram.js         the Three.js character and particles
+web/hologram.js         the Three.js head, bust and particles
+identity.py             the deterministic "who made you" answer
 web/style.css           layout and theme
 tests/                  pytest suite for the tools and the HTTP surface
 ```
@@ -97,13 +103,16 @@ whose `Host` header is not a loopback name, which blocks DNS-rebinding tricks.
 
 Verified on a Linux machine:
 
-- `pytest`: 67 tests covering every tool, the allowlist, path traversal (including
+- `pytest`: 101 tests covering every tool, the allowlist, path traversal (including
   a symlink escape), the private-address blocklist, the confirmation flow, the
-  no-key failure paths, and the Host-header guard.
+  no-key failure paths, the Host-header guard, and the "who made you" answer in
+  both languages.
 - The web UI in headless Chrome: page load, layout at 1440×900 and 390×844, the
-  Three.js hologram rendering, chat with no key (a clean Arabic message, not a
-  stack trace), a quick command opening a site, an app command asking for
-  confirmation, and the settings dialog saving and testing a key.
+  Three.js head rendering and staying centred at both widths, the idle, listening
+  and speaking colour states, chat with no key (a clean Arabic message, not a
+  stack trace), "مين اللي عملك؟" answered with Omar Waled without a key, a quick
+  command opening a site, an app command asking for confirmation, and the
+  settings dialog saving and testing a key.
 
 Not verified here, and needs the owner's machine:
 
@@ -118,7 +127,8 @@ Not verified here, and needs the owner's machine:
 ## Known limitations
 
 - The hologram is procedural geometry, not a rigged 3D model; it needs internet
-  to load Three.js from a CDN, and falls back to a static glyph without it.
+  to load Three.js from a CDN, and falls back to a static glyph without it. The
+  head is built from primitives, so it reads as a stylized hologram, not a sculpt.
 - Browser speech recognition works best in Chrome or Edge, may stop on its own,
   and is not reliable inside Qt WebEngine.
 - The top navigation items (Chat, Apps, Analysis, Tools) are decorative labels;

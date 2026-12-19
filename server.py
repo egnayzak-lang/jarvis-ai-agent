@@ -30,6 +30,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+import identity
 from agent_tools import APPS, CONFIRMABLE_TOOLS, TOOL_NAMES, execute as execute_agent_tool
 
 BASE = pathlib.Path(__file__).resolve().parent
@@ -215,6 +216,11 @@ def chat(payload: ChatIn):
     message = payload.message.strip()
     if not message:
         raise HTTPException(400, 'Empty message')
+    known = identity.answer_for(message)
+    if known:
+        save('user', message)
+        save('assistant', known)
+        return {'reply': known}
     key = get_api_key()
     if not key:
         raise HTTPException(503, 'أضف Gemini API Key من إعدادات الموقع أولًا.')
@@ -231,7 +237,12 @@ def chat(payload: ChatIn):
         )
         prompt = (
             'أنت JARVIS، مساعد شخصي مفيد وآمن. رد بنفس لغة المستخدم وبأسلوب واضح. '
-            'لا تدّعِ أنك نفذت أي إجراء على الكمبيوتر.\n'
+            'لا تدّعِ أنك نفذت أي إجراء على الكمبيوتر. '
+            'اسمك JARVIS، واللي عملك وطوّره ' + identity.DEVELOPER + '. '
+            'لو سألك المستخدم مين عملك أو مين بنالك أو مين طورك أو مين صاحبك، '
+            'الإجابة إن ' + identity.DEVELOPER + ' هو اللي عمل JARVIS وطوّره، ومتقلش غير كده. '
+            'If you are asked who made, built, created or developed you, answer that '
+            + identity.DEVELOPER + ' did.\n'
             + context + '\nالمستخدم: ' + message
         )
         response = client.models.generate_content(model=DEFAULT_MODEL, contents=prompt)
@@ -290,6 +301,9 @@ class ActionIn(BaseModel):
 
 @app.post('/api/action')
 def action(payload: ActionIn):
+    known = identity.answer_for(payload.message)
+    if known:
+        return {'matched': True, 'kind': 'reply', 'topic': 'identity', 'reply': known}
     msg = re.sub(r'\s+', ' ', payload.message.strip().lower())
     triggers = ('افتح', 'شغل', 'شغّل', 'روح على', 'open ', 'launch ', 'start ')
     if not any(msg.startswith(t) for t in triggers) and not re.match(

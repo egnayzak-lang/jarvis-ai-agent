@@ -141,3 +141,23 @@ def test_confirmed_save_note_through_the_agent_endpoint(client, isolated_home):
 
 def test_empty_message_is_rejected(client):
     assert client.post('/api/chat', json={'message': ''}).status_code == 422
+
+
+def test_identity_question_answered_without_a_key(client):
+    r = client.post('/api/action', json={'message': 'مين اللي عملك؟'})
+    assert r.status_code == 200
+    body = r.json()
+    assert body['matched'] is True and body['topic'] == 'identity'
+    assert 'Omar Waled' in body['reply']
+
+
+def test_identity_question_on_the_chat_endpoint_without_a_key(client):
+    r = client.post('/api/chat', json={'message': 'who made you'})
+    assert r.status_code == 200
+    assert 'Omar Waled' in r.json()['reply']
+
+
+def test_identity_answer_is_saved_in_history(client):
+    client.post('/api/chat', json={'message': 'مين طورك'})
+    roles = [row['role'] for row in client.get('/api/history').json()]
+    assert roles == ['user', 'assistant']
